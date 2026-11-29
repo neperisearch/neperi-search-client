@@ -221,6 +221,25 @@ const go = (name) => { if (location.hash === `#/${name}`) route(); else location
 const s = { collection: null, query: "", category: null, fields: {}, dates: {}, tags: [], domains: {}, order: null, top: PAGE };
 let res = null, seq = 0, timer = null;
 let storeFields = [], storeCats = [], catFields = null, tagCounts = new Map(), filtersSeq = 0;
+// the counts of the view: the facets of the last search or filtered list -- counted on what the query and the other filters
+// keep (each count leaves out its own filter), as the job board's; null (browsing the whole store): the store's own
+let live = null;
+const liveOf = (d) => (d.facets ? {
+  cats: new Map((d.facets.categories || []).map((x) => [x.value, x.count])),
+  fields: new Map((d.facets.fields || []).map((f) => [f.key, new Map((f.values || []).map((x) => [x.value, x.count]))])),
+} : null);
+// a value's count ("" the category): the view's when there is one (0: none of what is shown has it), else the store's own
+const viewCount = (k, v, own) => (live ? (k === "" ? live.cats : live.fields.get(k))?.get(v) ?? 0 : own);
+const withCount = (label, n) => (n ? `${label} (${countOf(n)})` : label);
+// the counts painted again after each view, in place: an option's text, a number beside a box (an open list stays open)
+function paintCounts() {
+  for (const el of document.querySelectorAll("[data-ck]")) {
+    const n = viewCount(el.dataset.ck, el.dataset.cv, Number(el.dataset.own || 0));
+    if (el.tagName === "OPTION") el.textContent = withCount(el.dataset.cv, n);
+    else { el.textContent = n ? countOf(n) : ""; el.hidden = !n; }
+  }
+  for (const el of document.querySelectorAll("[data-all]")) el.textContent = live ? "All" : withCount("All", Number(el.dataset.all));
+}
 // the store's named domains (GET …/domains) and its records within the domains in force («All (N)»). A domain «always
 // applied» narrows every search and count without a box; a «Show on UI» one is a box (its conditions or All); an admin key
 // has every domain as a box. s.domains: what differs from that, {name: "on" | "off"}, sent with every search and count
@@ -254,6 +273,11 @@ const maxTop = () => (cfg.write ? 100 : 50);   // a search page's server gives a
 function recordsPage() {
   setTitle("Records");
   const info = h("span", { class: "nw-info" });
+  // the three kinds of match, while searching: beside how fast it searched, each as the results mark it (hover: what it means)
+  const legend = h("span", { class: "nw-legend", hidden: true },
+    h("mark", { title: "The word as typed (case and accents aside)" }, "Exact keyword"),
+    h("mark", { class: "fz", title: "A word close to the one typed, chosen by the search: a typo, a missing letter, part of a word" }, "Similar word"),
+    h("mark", { class: "lm", title: "The typed letters close together and in order, inside another word" }, "Letter match"));
   const chips = h("div", { class: "nw-chips" });
   const input = h("input", { type: "search", placeholder: "Enter keywords to search the records…", autocomplete: "off", "aria-label": "Search" });
   input.value = s.query;
@@ -266,7 +290,7 @@ function recordsPage() {
   sortSel.addEventListener("change", () => changed({ order: sortSel.value }, true));
   const sortBar = h("div", { class: "nw-sortbar", hidden: true }, h("span", { class: "nw-ql" }, "Sort"), sortSel);
   const list = h("div", { class: "nw-results" });
-  R = { info, chips, input, setupBtn, allBox, selInfo, bulkBtn, builder, sortBar, list };
+  R = { info, legend, chips, input, setupBtn, allBox, selInfo, bulkBtn, builder, sortBar, list };
   allBox?.addEventListener("change", () => {
     if (allBox.checked) for (const it of res?.items || []) { if (picked.size < MAX_PICK) picked.add(it.id); }
     else picked.clear();
@@ -278,7 +302,7 @@ function recordsPage() {
     h("div", { class: "nw-top" },
       cfg.write ? h("button", { class: "primary", onclick: () => newRecord() }, "+ New") : null,
       cfg.write ? h("button", { onclick: () => importDialog() }, "Import Excel / CSV") : null,
-      setupBtn, info, chips),
+      setupBtn, info, legend, chips),
     // row 2, on the right: the records picked and what acts on them
     cfg.write ? h("div", { class: "nw-tools" }, h("span", { class: "nw-selbar" },
       h("label", { class: "nw-selall", title: "Select every record shown" }, allBox, "Select all"), selInfo), bulkBtn) : null,
@@ -376,26 +400,52 @@ async function pickCategory(cat) {
   changed({ category: cat, fields, tags });
 }
 
-// the view: words typed -> a search with the filters (POST …/search); nothing typed -> the store's records in id order (GET
-// …/items; a table's rows with their cells, POST …/items/get). The public API lists records with words only: filters with
-// no words wait for them
+// the view: words typed -> a search with the filters (POST …/search); filters and no words -> the records passing them, page
+// by page (POST …/search with no query: the store's order); nothing at all -> the store's records (GET …/items). A table's
+// rows come with their cells (POST …/items/get when a page lacks them)
+// A search leaves its weak matches out -- the API's quality under MIN_QUALITY -- of the list and its count, as the console
+// does; «Show N weaker matches» under the list brings them back -- and when nothing strong matched, it says so with the
+// button (the weak ones are not shown by themselves)
+const MIN_QUALITY = 0.3;
+let showWeak = false, weakFor = "";
+const reweak = (on) => { showWeak = on; s.top = PAGE; load(); };
+
 async function load(more = false) {
   if (!R) return;
   const my = ++seq;
+  if (s.query !== weakFor) {   // another query: its weak matches left out again
+    weakFor = s.query;
+    showWeak = false;
+  }
   syncUrl();
   if (!s.collection) { res = { items: [], total: 0 }; draw(); return; }
   const name = s.collection;
   try {
     let next;
     if (s.query) {
-      const body = { query: s.query, top_k: s.top, ...(s.category ? { category: s.category } : {}), ...dateFilters(),
+      const body = { query: s.query, top_k: s.top, facets: ["categories", "fields"], ...(showWeak ? {} : { min_quality: MIN_QUALITY }),
+        ...(s.category ? { category: s.category } : {}), ...dateFilters(),
         ...(Object.keys(fieldFilters()).length ? { fields: fieldFilters() } : {}), ...(s.tags.length ? { tags: s.tags } : {}),
         ...domainWant(), ...(s.order && s.order !== "score" ? { order: s.order } : {}) };
       const d = await api("POST", `/v1/neperi/collections/${enc(name)}/search`, body);
       const items = d.results || [];
-      next = { items, total: d.total, took_ms: d.took_ms, columns: d.columns, search: true, more: items.length >= s.top && s.top < maxTop() };
+      next = { items, total: d.total, took_ms: d.took_ms, columns: d.columns, search: true, weaker: d.weaker || 0, live: liveOf(d),
+        more: items.length >= s.top && s.top < maxTop() && items.length < (d.total ?? Infinity) };
     } else if (filtered()) {
-      next = { items: [], total: 0, wait: true };
+      const ord = orderScope().length ? orderNow() : "";
+      const body = { top_k: PAGE, offset: more && res?.next_offset ? res.next_offset : 0, facets: ["categories", "fields"],
+        ...(s.category ? { category: s.category } : {}), ...dateFilters(),
+        ...(Object.keys(fieldFilters()).length ? { fields: fieldFilters() } : {}), ...(s.tags.length ? { tags: s.tags } : {}),
+        ...domainWant(), ...(ord ? { order: ord } : {}) };
+      const d = await api("POST", `/v1/neperi/collections/${enc(name)}/search`, body);
+      let items = d.results || [];
+      if (isTable(name) && items.length && !items.some((x) => x.cells)) {
+        const g = await api("POST", `/v1/neperi/collections/${enc(name)}/items/get`, { ids: items.map((x) => x.id) });
+        const byId = new Map((g.items || []).map((x) => [x.id, x]));
+        items = items.map((x) => ({ ...x, cells: byId.get(x.id)?.cells || {} }));
+      }
+      next = { items: more && res?.items ? res.items.concat(items) : items, total: d.total, next_offset: d.next_offset,
+        more: d.next_offset != null, live: liveOf(d) };
     } else {
       // in the sort option picked (else the default one) a page at an offset; no option: by id, after the last one
       const ord = orderScope().length ? orderNow() : "";
@@ -413,7 +463,9 @@ async function load(more = false) {
     }
     if (my !== seq) return;          // a newer view is on its way
     res = next;
+    live = next.live || null;
     draw();
+    paintCounts();
     if (!more && R) R.list.scrollTop = 0;
   } catch (e) {
     if (my === seq) { res = { items: [], total: 0, error: e }; draw(); }
@@ -443,7 +495,8 @@ function syncUrl() {
 
 function draw() {
   if (!R || !res) return;
-  R.info.textContent = res.search ? `Searched in ${num(res.took_ms)} ms` : res.wait || res.error ? "" : plural(res.total || 0, "record", "records");
+  R.info.textContent = res.search ? `Searched in ${num(res.took_ms)} ms` : res.error ? "" : plural(res.total || 0, "record", "records");
+  R.legend.hidden = !(res.search && res.items.length);
   drawChips();
   drawSel();
   fillSort();
@@ -516,8 +569,10 @@ function drawBuilder() {
   // the store's own categories, each with how many records have it (a table has none: its columns filter it)
   if (s.collection && !isTable(s.collection) && (storeCats.length || s.category)) {
     const total = storeTotal ?? storeOf(s.collection)?.items;
-    const cat = h("select", {}, h("option", { value: "" }, total != null ? `All (${countOf(total)})` : "All"),
-      storeCats.map((c) => h("option", { value: c.value }, `${c.value} (${countOf(c.count)})`)));
+    const cat = h("select", {}, h("option", { value: "", ...(total != null ? { "data-all": total } : {}) },
+      total != null && !live ? `All (${countOf(total)})` : "All"),
+      storeCats.map((c) => h("option", { value: c.value, "data-ck": "", "data-cv": c.value, "data-own": c.count || 0 },
+        withCount(c.value, viewCount("", c.value, c.count)))));
     if (s.category && !storeCats.some((c) => c.value === s.category)) cat.append(h("option", { value: s.category }, s.category));
     cat.value = s.category || "";
     cat.classList.toggle("on", !!s.category);
@@ -583,7 +638,8 @@ function fieldControl(fd) {
   if (fd.type === "status") {   // one of its options, in their order, each with how many records have it
     const counts = new Map((fd.values || []).map((x) => [x.value, x.count]));
     const sel = h("select", {}, h("option", { value: "" }, "All"),
-      (fd.choices || []).map((c) => h("option", { value: c }, counts.has(c) ? `${c} (${countOf(counts.get(c))})` : c)));
+      (fd.choices || []).map((c) => h("option", { value: c, "data-ck": fd.key, "data-cv": c, "data-own": counts.get(c) || 0 },
+        withCount(c, viewCount(fd.key, c, counts.get(c) || 0)))));
     const v = Array.isArray(cur) ? cur[0] : cur;
     if (v && !(fd.choices || []).includes(v)) sel.append(h("option", { value: v }, v));
     sel.value = v || "";
@@ -656,7 +712,9 @@ function fieldControl(fd) {
           set(next.size ? [...next] : null, true);
           relabel();
         });
-        return h("label", { class: "nw-check" }, cb, h("span", {}, v), used.has(v) ? h("span", { class: "nw-n" }, countOf(used.get(v))) : null);
+        const n = viewCount(fd.key, v, used.get(v) || 0);
+        return h("label", { class: "nw-check" }, cb, h("span", {}, v),
+          h("span", { class: "nw-n", "data-ck": fd.key, "data-cv": v, "data-own": used.get(v) || 0, hidden: !n }, n ? countOf(n) : ""));
       }) : [h("p", { class: "nw-none" }, "No data")]));
     };
     if (find) find.addEventListener("input", drawBoxes);
@@ -804,23 +862,29 @@ function tableGrid(items) {
 function drawList() {
   if (!R) return;
   if (res.error) { R.list.replaceChildren(h("p", { class: "nw-err" }, errText(res.error))); return; }
-  if (res.wait) { R.list.replaceChildren(h("p", { class: "muted" }, "Type a few words to search with these filters.")); return; }
+  const weakBtn = (n) => h("div", { class: "nw-more" }, h("button", { onclick: () => reweak(true) },
+    `Show ${n} weaker ${n === 1 ? "match" : "matches"}`));
+  if (!res.items.length && res.search && !showWeak && res.weaker > 0) {   // only weak matches: said, a click away
+    R.list.replaceChildren(h("div", { class: "nw-empty" }, h("p", { class: "muted" }, `No strong matches for «${s.query}».`),
+      weakBtn(res.weaker)));
+    return;
+  }
   if (!res.items.length) {
     const none = h("p", { class: "muted" }, "No data");
     R.list.replaceChildren(!stores.length && cfg.write
       ? h("div", { class: "nw-empty" }, none, h("button", { class: "primary", onclick: () => newStoreDialog() }, "+ New data store")) : none);
     return;
   }
-  // the three kinds of match, while searching: each as the results mark it, what it means on hover
-  const legend = res.search ? h("div", { class: "nw-legend" },
-    h("mark", { title: "The word as typed (case and accents aside)" }, "Exact keyword"),
-    h("mark", { class: "fz", title: "A word close to the one typed, chosen by the search: a typo, a missing letter, part of a word" }, "Similar word"),
-    h("mark", { class: "lm", title: "The typed letters close together and in order, inside another word" }, "Letter match")) : null;
   // every result a letter match: said above them -- no word like what was typed
   const note = res.search && res.items.every((it) => it.letter_match) ? h("p", { class: "nw-weaknote" }, `Only letter matches for «${s.query}»:`) : null;
   const more = res.more ? h("div", { class: "nw-more" }, h("button", { onclick: loadMore },
     res.search ? "Show more" : `Show more (${num(Math.max(0, (res.total || 0) - res.items.length))})`)) : null;
-  fill(R.list, legend, note, isTable(s.collection) || res.items.some((it) => it.cells) ? tableGrid(res.items) : res.items.map(card), more);
+  // the weak matches left out, a click away under the list's end; shown, a click takes them off again
+  const weakRow = !res.search || res.more ? null
+    : !showWeak && res.weaker > 0 ? weakBtn(res.weaker)
+      : showWeak ? h("div", { class: "nw-more" }, h("button", { onclick: () => reweak(false) }, "Hide weaker matches")) : null;
+  fill(R.list, note, isTable(s.collection) || res.items.some((it) => it.cells) ? tableGrid(res.items) : res.items.map(card), more,
+    weakRow);
   if (more && "IntersectionObserver" in window) {
     // scrolled near the end: the next page comes by itself
     const io = new IntersectionObserver((seen) => { if (seen.some((x) => x.isIntersecting)) { io.disconnect(); loadMore(); } },

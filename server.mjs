@@ -43,7 +43,8 @@ const ROOT = fileURLToPath(new URL("./public/", import.meta.url));
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml" };
 // a search page (no NEPERI_WRITE): a short query, a page of results, no whole texts -- what a visitor may spend of your plan
-const PUBLIC = { query: 200, results: 50, list: 50 };
+const PUBLIC = { query: 200, results: 50, list: 50, offset: 10000 };
+const FACETS_OK = ["categories", "fields"];   // the counts beside a page's filters (each costs a little more of the plan)
 const JSON_LIMIT = 512 * 1024;           // a record of 20,000 characters and its fields, a few of them at once
 const FILE_LIMIT = 11 * 1024 * 1024;     // an Excel / CSV file: the API takes 10 MB, the form around it a little more
 
@@ -189,9 +190,15 @@ async function forward(req, res, url) {
         }
       }
       if (o.search && !can.write) {          // a visitor: a short query, a page of results, the search's own fields only
-        const { query, top_k, category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains } = b;
+        const { query, top_k, category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains,
+          offset, facets, min_quality, order } = b;
         b = { query: String(query || "").slice(0, PUBLIC.query), top_k: Math.max(1, Math.min(PUBLIC.results, Number(top_k) || 10)),
-          category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains: onlyOn(domains) };
+          category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains: onlyOn(domains),
+          // the next page of a filtered list, the counts beside the filters, the weak matches left out, a sort option
+          ...(Number(offset) > 0 ? { offset: Math.min(PUBLIC.offset, Math.floor(Number(offset))) } : {}),
+          ...(Array.isArray(facets) && facets.length ? { facets: facets.filter((f) => FACETS_OK.includes(f)) } : {}),
+          ...(Number(min_quality) > 0 && Number(min_quality) <= 1 ? { min_quality: Number(min_quality) } : {}),
+          ...(typeof order === "string" && order ? { order: order.slice(0, 64) } : {}) };
       }
       if (o.get && !can.write && Array.isArray(b.ids)) b.ids = b.ids.slice(0, PUBLIC.list);
       body = JSON.stringify(b);

@@ -54,6 +54,8 @@ Requires **Node.js 18+** (uses built-in modules only — no `npm install` needed
 
 - **Search as you type:** Handles typos, missing accents, prefix letters (`no ri 30` → *Norvik Ridge 30 L*), and match highlighting.
 - **Faceted filters:** Filter by category, custom fields (lists, statuses, number/date ranges, booleans), tags, and dates.
+- **Live filter counts:** The numbers beside each category and value follow the query and the other filters (the API's `facets`), as on the job board; pick filters without typing to list the matching records page by page.
+- **Weak matches on request:** Results under `min_quality` 0.3 are left out of the list and its count; *Show N weaker matches* brings them back (also when nothing strong matched).
 - **Domains:** Named sets of conditions a store keeps to — always applied (e.g. only published records), or a box visitors pick.
 - **Document & table views:** Displays text records as cards and imported Excel/CSV files as interactive tables.
 - **Local admin mode (`NEPERI_WRITE=1`):** Create stores, add/edit records, import `.xlsx` / `.csv` files, and run bulk actions.
