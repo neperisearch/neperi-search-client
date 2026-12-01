@@ -273,11 +273,6 @@ const maxTop = () => (cfg.write ? 100 : 50);   // a search page's server gives a
 function recordsPage() {
   setTitle("Records");
   const info = h("span", { class: "nw-info" });
-  // the three kinds of match, while searching: beside how fast it searched, each as the results mark it (hover: what it means)
-  const legend = h("span", { class: "nw-legend", hidden: true },
-    h("mark", { title: "The word as typed (case and accents aside)" }, "Exact keyword"),
-    h("mark", { class: "fz", title: "A word close to the one typed, chosen by the search: a typo, a missing letter, part of a word" }, "Similar word"),
-    h("mark", { class: "lm", title: "The typed letters close together and in order, inside another word" }, "Letter match"));
   const chips = h("div", { class: "nw-chips" });
   const input = h("input", { type: "search", placeholder: "Enter keywords to search the records…", autocomplete: "off", "aria-label": "Search" });
   input.value = s.query;
@@ -290,7 +285,7 @@ function recordsPage() {
   sortSel.addEventListener("change", () => changed({ order: sortSel.value }, true));
   const sortBar = h("div", { class: "nw-sortbar", hidden: true }, h("span", { class: "nw-ql" }, "Sort"), sortSel);
   const list = h("div", { class: "nw-results" });
-  R = { info, legend, chips, input, setupBtn, allBox, selInfo, bulkBtn, builder, sortBar, list };
+  R = { info, chips, input, setupBtn, allBox, selInfo, bulkBtn, builder, sortBar, list };
   allBox?.addEventListener("change", () => {
     if (allBox.checked) for (const it of res?.items || []) { if (picked.size < MAX_PICK) picked.add(it.id); }
     else picked.clear();
@@ -302,7 +297,7 @@ function recordsPage() {
     h("div", { class: "nw-top" },
       cfg.write ? h("button", { class: "primary", onclick: () => newRecord() }, "+ New") : null,
       cfg.write ? h("button", { onclick: () => importDialog() }, "Import Excel / CSV") : null,
-      setupBtn, info, legend, chips),
+      setupBtn, info, chips),
     // row 2, on the right: the records picked and what acts on them
     cfg.write ? h("div", { class: "nw-tools" }, h("span", { class: "nw-selbar" },
       h("label", { class: "nw-selall", title: "Select every record shown" }, allBox, "Select all"), selInfo), bulkBtn) : null,
@@ -423,7 +418,9 @@ async function load(more = false) {
   try {
     let next;
     if (s.query) {
-      const body = { query: s.query, top_k: s.top, facets: ["categories", "fields"], ...(showWeak ? {} : { min_quality: MIN_QUALITY }),
+      // the weak ones shown: the same threshold and show_weaker -- they come after the others, what was shown stays on top
+      const body = { query: s.query, top_k: s.top, facets: ["categories", "fields"], min_quality: MIN_QUALITY,
+        ...(showWeak ? { show_weaker: true } : {}),
         ...(s.category ? { category: s.category } : {}), ...dateFilters(),
         ...(Object.keys(fieldFilters()).length ? { fields: fieldFilters() } : {}), ...(s.tags.length ? { tags: s.tags } : {}),
         ...domainWant(), ...(s.order && s.order !== "score" ? { order: s.order } : {}) };
@@ -496,7 +493,6 @@ function syncUrl() {
 function draw() {
   if (!R || !res) return;
   R.info.textContent = res.search ? `Searched in ${num(res.took_ms)} ms` : res.error ? "" : plural(res.total || 0, "record", "records");
-  R.legend.hidden = !(res.search && res.items.length);
   drawChips();
   drawSel();
   fillSort();

@@ -191,13 +191,14 @@ async function forward(req, res, url) {
       }
       if (o.search && !can.write) {          // a visitor: a short query, a page of results, the search's own fields only
         const { query, top_k, category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains,
-          offset, facets, min_quality, order } = b;
+          offset, facets, min_quality, show_weaker, order } = b;
         b = { query: String(query || "").slice(0, PUBLIC.query), top_k: Math.max(1, Math.min(PUBLIC.results, Number(top_k) || 10)),
           category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains: onlyOn(domains),
           // the next page of a filtered list, the counts beside the filters, the weak matches left out, a sort option
           ...(Number(offset) > 0 ? { offset: Math.min(PUBLIC.offset, Math.floor(Number(offset))) } : {}),
           ...(Array.isArray(facets) && facets.length ? { facets: facets.filter((f) => FACETS_OK.includes(f)) } : {}),
           ...(Number(min_quality) > 0 && Number(min_quality) <= 1 ? { min_quality: Number(min_quality) } : {}),
+          ...(show_weaker === true ? { show_weaker: true } : {}),
           ...(typeof order === "string" && order ? { order: order.slice(0, 64) } : {}) };
       }
       if (o.get && !can.write && Array.isArray(b.ids)) b.ids = b.ids.slice(0, PUBLIC.list);
