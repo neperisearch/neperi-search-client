@@ -44,7 +44,7 @@ const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; ch
   ".svg": "image/svg+xml" };
 // a search page (no NEPERI_WRITE): a short query, a page of results, no whole texts -- what a visitor may spend of your plan
 const PUBLIC = { query: 200, results: 50, list: 50, offset: 10000 };
-const FACETS_OK = ["categories", "fields"];   // the counts beside a page's filters (each costs a little more of the plan)
+const FACETS_OK = ["categories", "fields", "tags"];   // the counts beside a page's filters (each costs a little more of the plan)
 const JSON_LIMIT = 512 * 1024;           // a record of 20,000 characters and its fields, a few of them at once
 const FILE_LIMIT = 11 * 1024 * 1024;     // an Excel / CSV file: the API takes 10 MB, the form around it a little more
 
@@ -119,6 +119,8 @@ const ROUTES = [
   ["PATCH", at(`/collections/${S}/items/(.+)`), "write", { store: true }],
   ["POST", at(`/collections/${S}/search`), "read", { store: true, search: true }],
   ["POST", at(`/collections/${S}/import`), "write", { store: true, file: true }],
+  // the import dialog reads the file first (its sheets, columns, what an update does) -- as the console's
+  ["POST", at("/import/preview"), "write", { file: true }],
   ["GET", at(`/collections/${S}/tags`), "read", { store: true, cache: true }],
   ["PUT", at(`/collections/${S}/categories`), "write", { store: true }],
   ["GET", at(`/collections/${S}/fields/suggest`), "admin", { store: true }],
@@ -190,11 +192,12 @@ async function forward(req, res, url) {
         }
       }
       if (o.search && !can.write) {          // a visitor: a short query, a page of results, the search's own fields only
-        const { query, top_k, category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains,
+        const { query, top_k, category, tags, tag_path, fields, columns, created_from, created_to, updated_from, updated_to, domains,
           offset, facets, min_quality, show_weaker, order } = b;
         b = { query: String(query || "").slice(0, PUBLIC.query), top_k: Math.max(1, Math.min(PUBLIC.results, Number(top_k) || 10)),
           category, tags, fields, columns, created_from, created_to, updated_from, updated_to, domains: onlyOn(domains),
           // the next page of a filtered list, the counts beside the filters, the weak matches left out, a sort option
+          ...(Array.isArray(tag_path) && tag_path.length ? { tag_path: tag_path.slice(0, 12).map((t) => String(t).slice(0, 120)) } : {}),
           ...(Number(offset) > 0 ? { offset: Math.min(PUBLIC.offset, Math.floor(Number(offset))) } : {}),
           ...(Array.isArray(facets) && facets.length ? { facets: facets.filter((f) => FACETS_OK.includes(f)) } : {}),
           ...(Number(min_quality) > 0 && Number(min_quality) <= 1 ? { min_quality: Number(min_quality) } : {}),

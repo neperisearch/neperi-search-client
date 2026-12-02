@@ -166,6 +166,46 @@ function confirmDialog(text, { ok = "OK", danger = false } = {}) {
   });
 }
 
+// a status field's options (Store setup › Attributes ☰): one a line, in their order -- the values the records carry a click away;
+// 1 to 50 of them, 100 characters at most each (the API's own limits)
+function optionsPopup(r, after) {
+  const start = (r.options || []).join("\n");
+  const box = h("textarea", { class: "nw-valsta", spellcheck: "false" }, start);
+  const read = () => {
+    const seen = new Set(), out = [];
+    for (const line of box.value.split("\n")) {
+      const v = line.trim().replace(/\s+/g, " ");
+      if (v && !seen.has(v.toLowerCase())) { seen.add(v.toLowerCase()); out.push(v); }
+    }
+    return out;
+  };
+  const n = h("span", { class: "nw-fsrc" });
+  const count = () => { n.textContent = `${read().length} options`; };
+  box.addEventListener("input", count);
+  count();
+  const carried = r.values || [];
+  const pull = h("button", { type: "button", class: "small", disabled: !carried.length, onclick: () => {
+    const have = new Set(read().map((v) => v.toLowerCase()));
+    const more = carried.filter((v) => !have.has(String(v).toLowerCase()));
+    if (more.length) box.value = `${box.value.replace(/\s+$/, "")}${box.value.trim() ? "\n" : ""}${more.join("\n")}`;
+    count();
+  } }, `From the records (${carried.length})`);
+  const err = h("div", { class: "nw-err" });
+  const ui = sheet(`Options · ${r.label || r.key}`, h("div", { class: "nw-form" },
+    h("span", { class: "nw-fsrc" }, "One option a line, in their order"), box, h("div", { class: "nw-valsbar" }, n, pull), err),
+  (leave) => [h("span", { class: "spacer" }), h("button", { onclick: leave }, "Cancel"), h("button", { class: "primary", onclick: () => {
+    const v = read();
+    if (!v.length) { err.textContent = "One option at least."; return; }
+    if (v.length > 50) { err.textContent = "50 options at most."; return; }
+    const long = v.find((x) => x.length > 100);
+    if (long) { err.textContent = `Too long (100 characters at most): «${long.slice(0, 40)}»`; return; }
+    r.options = v;
+    after();
+    ui.close();
+  } }, "Apply")], { dirty: () => box.value !== start });
+  setTimeout(() => box.focus(), 0);
+}
+
 // -- theme: the system's, light or dark (◐ in the top bar), remembered in this browser ----------------------------
 const THEMES = { auto: "◐ System", light: "☀ Light", dark: "☾ Dark" };
 function applyTheme(next) {
@@ -218,15 +258,18 @@ const go = (name) => { if (location.hash === `#/${name}`) route(); else location
 // Records
 // =====================================================================================================================
 // what is shown: the store, the words typed, its category, its filter fields {key: condition}, the days, the tags picked
-const s = { collection: null, query: "", category: null, fields: {}, dates: {}, tags: [], domains: {}, order: null, top: PAGE };
+const s = { collection: null, query: "", category: null, fields: {}, dates: {}, tags: [], tagPath: [], domains: {}, order: null, top: PAGE };
 let res = null, seq = 0, timer = null;
-let storeFields = [], storeCats = [], catFields = null, tagCounts = new Map(), filtersSeq = 0;
+let storeFields = [], storeCats = [], catFields = null, tagCounts = new Map(), tagTree = [], filtersSeq = 0;
+const TAGS_OPEN_KEY = "neperi.sample.tags_on";
+let tagsOpen = recall(TAGS_OPEN_KEY) !== "0", tagFilter = "", openTagPath = [], openExtra = 0;
 // the counts of the view: the facets of the last search or filtered list -- counted on what the query and the other filters
 // keep (each count leaves out its own filter), as the job board's; null (browsing the whole store): the store's own
 let live = null;
 const liveOf = (d) => (d.facets ? {
   cats: new Map((d.facets.categories || []).map((x) => [x.value, x.count])),
   fields: new Map((d.facets.fields || []).map((f) => [f.key, new Map((f.values || []).map((x) => [x.value, x.count]))])),
+  tags: d.facets.tags || null,
 } : null);
 // a value's count ("" the category): the view's when there is one (0: none of what is shown has it), else the store's own
 const viewCount = (k, v, own) => (live ? (k === "" ? live.cats : live.fields.get(k))?.get(v) ?? 0 : own);
@@ -267,7 +310,7 @@ const fieldOn = (v) => v != null && (Array.isArray(v) ? v.length > 0 : typeof v 
 const fieldFilters = () => Object.fromEntries(Object.entries(s.fields).filter(([, v]) => fieldOn(v)));
 const dateFilters = () => Object.fromEntries(Object.entries(s.dates).filter(([, v]) => v));
 const filtered = () => !!(s.category || Object.keys(fieldFilters()).length || Object.keys(dateFilters()).length || s.tags.length
-  || Object.values(s.domains).includes("on"));
+  || s.tagPath.length || Object.keys(s.domains).length || storeDomains.some((d) => domainOn(d)));
 const maxTop = () => (cfg.write ? 100 : 50);   // a search page's server gives at most 50 results
 
 function recordsPage() {
@@ -276,16 +319,39 @@ function recordsPage() {
   const chips = h("div", { class: "nw-chips" });
   const input = h("input", { type: "search", placeholder: "Enter keywords to search the records…", autocomplete: "off", "aria-label": "Search" });
   input.value = s.query;
+  const storeSel = h("select", { "aria-label": "Data store", title: "Data store" });
+  storeSel.addEventListener("change", () => pickStore(storeSel.value));
+  const storeWrap = h("label", { class: "nw-store" }, h("span", { class: "nw-ql" }, "Data store"), storeSel);
   const setupBtn = h("button", { hidden: true, onclick: () => s.collection && setupDialog(s.collection) }, "⚙ Store setup");
   const allBox = cfg.write ? h("input", { type: "checkbox", disabled: true }) : null;
   const selInfo = h("span", { class: "nw-selinfo" });
   const bulkBtn = cfg.write ? h("button", { class: "small", disabled: true, onclick: () => bulkDialog() }, "Bulk action") : null;
-  const builder = h("div", { class: "nw-qb" });
+  const domainBar = h("div", { class: "nw-domains", hidden: true });
+  const builder = h("div", { class: "nw-qb", hidden: true });
+  const tagChk = h("input", { type: "checkbox", checked: tagsOpen });
+  const tagBadge = h("span", { class: "nw-tbadge", hidden: true });
+  const tagSwitch = h("label", { class: "nw-tswitch", hidden: true, title: "Show or hide the tag tree panel" },
+    tagChk, h("span", { class: "nw-ttrack" }, h("i", {})), h("span", { class: "nw-ql" }, ico("tag"), "Tags"), tagBadge);
+  tagChk.addEventListener("change", () => {
+    tagsOpen = tagChk.checked;
+    remember(TAGS_OPEN_KEY, tagsOpen ? "1" : "0");
+    drawTagPane();
+  });
   sortSel = h("select", { "aria-label": "Sort" });
   sortSel.addEventListener("change", () => changed({ order: sortSel.value }, true));
-  const sortBar = h("div", { class: "nw-sortbar", hidden: true }, h("span", { class: "nw-ql" }, "Sort"), sortSel);
+  const sortGroup = h("span", { class: "nw-sortgrp", hidden: true }, h("span", { class: "nw-ql" }, ico("sort"), "Sort"), sortSel);
+  const sortRight = h("div", { class: "nw-sortright" }, tagSwitch, sortGroup);
+  const sortBar = h("div", { class: "nw-sortbar", hidden: true }, chips, sortRight);
   const list = h("div", { class: "nw-results" });
-  R = { info, chips, input, setupBtn, allBox, selInfo, bulkBtn, builder, sortBar, list };
+  const tagSearch = h("input", { type: "search", placeholder: "Filter tags…", autocomplete: "off", "aria-label": "Filter tags" });
+  const tagClear = h("button", { type: "button", class: "small", hidden: true, onclick: () => { openTagPath = []; openExtra = 0; changed({ tags: [], tagPath: [] }, true); } }, "Clear");
+  const tagTreeBox = h("div", { class: "nw-ttree" });
+  const tagPaneHead = h("div", { class: "nw-thead" }, ico("tag"), h("strong", {}, "Tags"), h("span", { class: "nw-tsub" }), h("span", { class: "spacer" }), tagClear);
+  const tagPane = h("aside", { class: "nw-tagpane", hidden: true, "aria-label": "Tag tree" }, tagPaneHead, tagSearch, tagTreeBox);
+  tagSearch.value = tagFilter;
+  tagSearch.addEventListener("input", () => { tagFilter = tagSearch.value; drawTagTree(); });
+  const contentBox = h("div", { class: "nw-content" }, list, tagPane);
+  R = { info, chips, input, storeSel, setupBtn, allBox, selInfo, bulkBtn, domainBar, builder, sortBar, sortGroup, tagSwitch, tagChk, tagBadge, contentBox, list, tagPane, tagPaneHead, tagSearch, tagClear, tagTreeBox };
   allBox?.addEventListener("change", () => {
     if (allBox.checked) for (const it of res?.items || []) { if (picked.size < MAX_PICK) picked.add(it.id); }
     else picked.clear();
@@ -293,18 +359,18 @@ function recordsPage() {
   });
   fill(page,
     h("h2", {}, "Records"),
-    // row 1: create, import, store setup, how many or how fast, the conditions in use as chips
+    // row 1: create, import, data store, store setup, how many or how fast
     h("div", { class: "nw-top" },
       cfg.write ? h("button", { class: "primary", onclick: () => newRecord() }, "+ New") : null,
       cfg.write ? h("button", { onclick: () => importDialog() }, "Import Excel / CSV") : null,
-      setupBtn, info, chips),
+      storeWrap, setupBtn, info),
     // row 2, on the right: the records picked and what acts on them
     cfg.write ? h("div", { class: "nw-tools" }, h("span", { class: "nw-selbar" },
       h("label", { class: "nw-selall", title: "Select every record shown" }, allBox, "Select all"), selInfo), bulkBtn) : null,
     h("div", { class: "nw-search" }, h("span", { class: "ico" }, "⌕"), input,
       h("button", { type: "button", class: "clear", title: "Clear the search",
         onclick: () => { input.value = ""; changed({ query: "", order: null }, true); input.focus(); } }, "×")),
-    builder, sortBar, list);
+    domainBar, builder, sortBar, contentBox);
   input.addEventListener("input", () => {
     clearTimeout(timer);
     timer = setTimeout(() => changed({ query: input.value.trim(), order: null }, true), 250);   // each search: the best match first
@@ -334,7 +400,7 @@ function changed(patch, keep = false) {
 // days stay: every store has them). One is always picked: the one asked for, else the last one, else the first
 async function pickStore(name, keep = {}) {
   name = [name, recall(STORE_KEY)].find((n) => n && storeOf(n)) || stores[0]?.name || null;
-  Object.assign(s, { collection: name, category: keep.category || null, fields: {}, tags: keep.tags || [], domains: {}, order: null });
+  Object.assign(s, { collection: name, category: keep.category || null, fields: {}, tags: keep.tags || [], tagPath: keep.tagPath || [], domains: {}, order: null });
   if (name) remember(STORE_KEY, name);
   storeFields = [];
   storeCats = [];
@@ -343,40 +409,51 @@ async function pickStore(name, keep = {}) {
   storeOrders = [];
   catFields = null;
   tagCounts = new Map();
+  tagTree = [];
+  openTagPath = keep.tagPath ? [...keep.tagPath] : [];
+  openExtra = openTagPath.length ? 1 : 0;
   changed({});
   if (name) await loadStoreFilters(name);
 }
 const catFieldsOf = (name, cat) => api("GET", `/v1/neperi/fields?values=1&collection=${enc(name)}&category=${enc(cat)}${domainQS()}`)
   .then((r) => r.fields || []).catch(() => null);
-const tagCountsOf = (name, cat) => api("GET", `/v1/neperi/collections/${enc(name)}/tags?limit=300${cat ? `&category=${enc(cat)}` : ""}${domainQS()}`)
-  .then((r) => new Map((r.tags || []).map((x) => [x.tag, x.count]))).catch(() => null);
+const tagDataOf = (name, cat) => api("GET", `/v1/neperi/collections/${enc(name)}/tags?limit=300${cat ? `&category=${enc(cat)}` : ""}${domainQS()}`)
+  .then((r) => ({ counts: new Map((r.tags || []).map((x) => [x.tag, x.count])), tree: r.tree || [] })).catch(() => null);
 async function loadStoreFilters(name) {
   const my = ++filtersSeq;
-  const [fr, cr, cf, tc, dr, sr] = await Promise.all([
+  const [fr, cr, cf, td, dr, sr] = await Promise.all([
     api("GET", `/v1/neperi/fields?values=1&collection=${enc(name)}${domainQS()}`).catch(() => ({ fields: [] })),
     isTable(name) ? { categories: [] } : api("GET", `/v1/neperi/categories?collection=${enc(name)}${domainQS()}`).catch(() => ({ categories: [] })),
-    s.category ? catFieldsOf(name, s.category) : null, tagCountsOf(name, s.category),
+    s.category ? catFieldsOf(name, s.category) : null, isTable(name) ? null : tagDataOf(name, s.category),
     api("GET", `/v1/neperi/collections/${enc(name)}/domains`).catch(() => ({ domains: [] })),
     api("GET", `/v1/neperi/collections/${enc(name)}/sort`).catch(() => ({ sort: [] }))]);
   if (my !== filtersSeq || s.collection !== name) return;     // another store picked meanwhile
+  const firstMeta = !storeDomains.length && !storeOrders.length;
   storeFields = fr.fields || [];
   storeCats = cr.categories || [];
   storeTotal = cr.total ?? null;
   storeDomains = dr.domains || [];
   storeOrders = sr.sort || [];
   catFields = cf;
-  tagCounts = tc || new Map();
-  if (R) { drawBuilder(); drawChips(); }
+  tagCounts = td?.counts || new Map();
+  tagTree = td?.tree || [];
+  if (R) {
+    drawBuilder(); drawChips(); fillSort(); drawTagPane();
+    if (firstMeta && !s.query && (storeDomains.some((d) => domainOn(d)) || storeOrders.length)) load();
+  }
 }
 // a category picked shows only the fields its records carry, each with their values and range; a filter on a field it hides
 // goes, and so does a ticked value or a tag it lacks
 async function pickCategory(cat) {
   const name = s.collection, my = ++filtersSeq;
-  const [next, counts] = await Promise.all([cat ? catFieldsOf(name, cat) : null, tagCountsOf(name, cat)]);
+  const [next, td] = await Promise.all([cat ? catFieldsOf(name, cat) : null, isTable(name) ? null : tagDataOf(name, cat)]);
   if (my !== filtersSeq || s.collection !== name) return;
   catFields = next;
-  if (counts) tagCounts = counts;
+  if (td) { tagCounts = td.counts; tagTree = td.tree; }
+  const counts = td?.counts || null;
   const tags = cat && counts ? s.tags.filter((g) => counts.has(g)) : s.tags;
+  const tagPath = cat && counts && s.tagPath.length && !counts.has(s.tagPath[0]) ? [] : s.tagPath;
+  if (!tagPath.length && openTagPath.length && cat && counts && !counts.has(openTagPath[0])) { openTagPath = []; openExtra = 0; }
   const fields = { ...s.fields };
   if (cat && next) {
     const shown = new Map(next.map((fd) => [fd.key, fd]));
@@ -392,7 +469,7 @@ async function pickCategory(cat) {
       if (fd.type === "status" && !(fd.values || []).some((x) => x.value === v)) delete fields[k];
     }
   }
-  changed({ category: cat, fields, tags });
+  changed({ category: cat, fields, tags, tagPath });
 }
 
 // the view: words typed -> a search with the filters (POST …/search); filters and no words -> the records passing them, page
@@ -419,10 +496,11 @@ async function load(more = false) {
     let next;
     if (s.query) {
       // the weak ones shown: the same threshold and show_weaker -- they come after the others, what was shown stays on top
-      const body = { query: s.query, top_k: s.top, facets: ["categories", "fields"], min_quality: MIN_QUALITY,
+      const body = { query: s.query, top_k: s.top, facets: ["categories", "fields", "tags"], min_quality: MIN_QUALITY,
         ...(showWeak ? { show_weaker: true } : {}),
         ...(s.category ? { category: s.category } : {}), ...dateFilters(),
         ...(Object.keys(fieldFilters()).length ? { fields: fieldFilters() } : {}), ...(s.tags.length ? { tags: s.tags } : {}),
+        ...(s.tagPath.length ? { tag_path: s.tagPath } : {}),
         ...domainWant(), ...(s.order && s.order !== "score" ? { order: s.order } : {}) };
       const d = await api("POST", `/v1/neperi/collections/${enc(name)}/search`, body);
       const items = d.results || [];
@@ -430,9 +508,10 @@ async function load(more = false) {
         more: items.length >= s.top && s.top < maxTop() && items.length < (d.total ?? Infinity) };
     } else if (filtered()) {
       const ord = orderScope().length ? orderNow() : "";
-      const body = { top_k: PAGE, offset: more && res?.next_offset ? res.next_offset : 0, facets: ["categories", "fields"],
+      const body = { top_k: PAGE, offset: more && res?.next_offset ? res.next_offset : 0, facets: ["categories", "fields", "tags"],
         ...(s.category ? { category: s.category } : {}), ...dateFilters(),
         ...(Object.keys(fieldFilters()).length ? { fields: fieldFilters() } : {}), ...(s.tags.length ? { tags: s.tags } : {}),
+        ...(s.tagPath.length ? { tag_path: s.tagPath } : {}),
         ...domainWant(), ...(ord ? { order: ord } : {}) };
       const d = await api("POST", `/v1/neperi/collections/${enc(name)}/search`, body);
       let items = d.results || [];
@@ -487,6 +566,7 @@ function syncUrl() {
   if (s.query) p.set("q", s.query);
   if (s.category) p.set("category", s.category);
   for (const g of s.tags) p.append("tag", g);
+  for (const g of s.tagPath) p.append("tp", g);
   history.replaceState(null, "", `${location.pathname}${p.toString() ? `?${p}` : ""}${location.hash}`);
 }
 
@@ -496,37 +576,75 @@ function draw() {
   drawChips();
   drawSel();
   fillSort();
+  drawTagPane();
   drawList();
 }
 
-// -- the conditions in use: a chip each, × takes it off -------------------------------------------------------------
+// -- the conditions in use: a coloured chip + icon each, × takes it off ---------------------------------------------
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICONS = {
+  tag: ["M2.2 8.4V3.2A1.2 1.2 0 0 1 3.4 2h5.2l5.2 5.2a1.4 1.4 0 0 1 0 2l-4.4 4.4a1.4 1.4 0 0 1-2 0L2.2 8.4Z", "M5.3 5.3h.02"],
+  tree: ["M3.5 2.5v7.5a2 2 0 0 0 2 2h6.5", "M3.5 6.8h5.5", "M10.2 9.8l2.3 2.2-2.3 2.2"],
+  cat: ["M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.4 1.7h4.6A1.5 1.5 0 0 1 14 6.2v5.3a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"],
+  fld: ["M2.5 3.2h11L9.4 8.1v3.7l-2.8 1.6V8.1L2.5 3.2Z"],
+  num: ["M5.8 2.5L4.2 13.5", "M11.8 2.5l-1.6 11", "M2.5 6h11", "M2.2 10h11"],
+  date: ["M2.5 4.5a1.2 1.2 0 0 1 1.2-1.2h8.6a1.2 1.2 0 0 1 1.2 1.2v7.8a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V4.5Z", "M5.2 2.3v2.2", "M10.8 2.3v2.2", "M2.5 7.2h11"],
+  domain: ["M8 2.2L2.2 5.2 8 8.2l5.8-3L8 2.2Z", "M2.2 8.5L8 11.5l5.8-3", "M2.2 11.6L8 14.6l5.8-3"],
+  sort: ["M4.5 3v10", "M2.2 10.7L4.5 13l2.3-2.3", "M9.5 4.5h4.5", "M9.5 8h3.3", "M9.5 11.5h2"],
+};
+function ico(name) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.65");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", "nw-ico");
+  for (const d of ICONS[name] || []) {
+    const p = document.createElementNS(SVG_NS, "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  return svg;
+}
+
 const dayText = (a, b) => (a && b ? `${a} – ${b}` : a ? `≥ ${a}` : `≤ ${b}`);
 const rangeText = (v) => (v.from != null && v.to != null ? `${num(v.from)} – ${num(v.to)}` : v.from != null ? `≥ ${num(v.from)}` : `≤ ${num(v.to)}`);
 const valueText = (fd, v) => (fd.type === "number" ? rangeText(v) : fd.type === "date" ? dayText(v.from, v.to)
   : fd.type === "bool" ? (v ? "Yes" : "No") : Array.isArray(v) ? v.join(", ") : String(v));
 function drawChips() {
   if (!R) return;
-  const chip = (label, off) => h("span", { class: "nw-chip", title: label }, label,
+  const chip = (kind, iconName, label, off) => h("span", { class: `nw-chip ${kind}`, title: label },
+    ico(iconName), h("span", {}, label),
     h("button", { type: "button", title: "Remove the filter", onclick: off }, "×"));
   const on = [];
-  if (s.category) on.push(chip(`Category: ${s.category}`, () => changed({ category: null })));
+  if (s.category) on.push(chip("cat", "cat", `Category: ${s.category}`, () => changed({ category: null })));
   for (const fd of storeFields) {
     const v = s.fields[fd.key];
-    if (fieldOn(v)) on.push(chip(`${fd.label}: ${valueText(fd, v)}`, () => changed({ fields: { ...s.fields, [fd.key]: null } })));
+    if (fieldOn(v)) {
+      const kind = fd.type === "number" ? "num" : fd.type === "date" ? "date" : "fld";
+      on.push(chip(kind, kind, `${fd.label}: ${valueText(fd, v)}`, () => changed({ fields: { ...s.fields, [fd.key]: null } })));
+    }
   }
   for (const g of s.tags) {
     const n = tagCounts.get(g);
-    on.push(chip(`Tag: ${g}${n != null ? ` (${countOf(n)})` : ""}`, () => changed({ tags: s.tags.filter((x) => x !== g) })));
+    on.push(chip("tag", "tag", `Tag: ${g}${n != null ? ` (${countOf(n)})` : ""}`, () => changed({ tags: s.tags.filter((x) => x !== g) }, true)));
+  }
+  if (s.tagPath.length) {
+    on.push(chip("tag", "tree", `Tag tree: ${s.tagPath.join(" › ")}`, () => { openTagPath = []; openExtra = 0; changed({ tagPath: [] }, true); }));
   }
   const d = s.dates;
   if (d.created_from || d.created_to) {
-    on.push(chip(`Created: ${dayText(d.created_from, d.created_to)}`, () => changed({ dates: { ...s.dates, created_from: null, created_to: null } })));
+    on.push(chip("date", "date", `Created: ${dayText(d.created_from, d.created_to)}`, () => changed({ dates: { ...s.dates, created_from: null, created_to: null } })));
   }
   if (d.updated_from || d.updated_to) {
-    on.push(chip(`Changed: ${dayText(d.updated_from, d.updated_to)}`, () => changed({ dates: { ...s.dates, updated_from: null, updated_to: null } })));
+    on.push(chip("date", "date", `Changed: ${dayText(d.updated_from, d.updated_to)}`, () => changed({ dates: { ...s.dates, updated_from: null, updated_to: null } })));
   }
-  if (on.length > 1) on.push(h("button", { class: "small", onclick: () => changed({ category: null, fields: {}, dates: {}, tags: [] }) }, "Clear all filters"));
+  if (on.length > 1) on.push(h("button", { class: "small", onclick: () => { openTagPath = []; openExtra = 0; changed({ category: null, fields: {}, dates: {}, tags: [], tagPath: [] }); } }, "Clear all"));
   R.chips.replaceChildren(...on);
+  fillSort();
 }
 
 // -- the query builder: the data store, its category and fields, the days -------------------------------------------
@@ -556,12 +674,17 @@ const qRange = (label, ...controls) => { const c = q(label, ...controls); c.clas
 function drawBuilder() {
   if (!R) return;
   closePop();
+  if (R.storeSel) {
+    R.storeSel.replaceChildren(...stores.map((c) => h("option", { value: c.name }, c.name)));
+    R.storeSel.disabled = !stores.length;
+    R.storeSel.value = s.collection || "";
+  }
+  const doms = s.collection ? domainsShown() : [];
+  if (R.domainBar) {
+    R.domainBar.hidden = !doms.length;
+    R.domainBar.replaceChildren(...(doms.length ? [h("span", { class: "nw-ql" }, ico("domain"), "Domains"), ...doms.map(domainControl)] : []));
+  }
   const parts = [];
-  const store = h("select", { title: "Data store", disabled: !stores.length }, stores.map((c) => h("option", { value: c.name }, c.name)));
-  store.value = s.collection || "";
-  store.addEventListener("change", () => pickStore(store.value));
-  parts.push(q("Data store", store));
-  if (s.collection) for (const d of domainsShown()) parts.push(domainControl(d));
   // the store's own categories, each with how many records have it (a table has none: its columns filter it)
   if (s.collection && !isTable(s.collection) && (storeCats.length || s.category)) {
     const total = storeTotal ?? storeOf(s.collection)?.items;
@@ -573,7 +696,9 @@ function drawBuilder() {
     cat.value = s.category || "";
     cat.classList.toggle("on", !!s.category);
     cat.addEventListener("change", () => pickCategory(cat.value || null));
-    parts.push(q("Category", cat));
+    const catCell = q("Category", cat);
+    catCell.classList.add("cat");
+    parts.push(catCell);
   }
   if (s.collection) for (const fd of fieldsInView()) parts.push(fieldControl(fd));
   // no common Time box: the record's own days are attributes (Created / Changed), shown when the store declares them
@@ -583,20 +708,132 @@ function drawBuilder() {
     R.setupBtn.hidden = !canSetup;
     if (canSetup) R.setupBtn.textContent = cfg.admin ? "⚙ Store setup" : "⚙ Categories";
   }
+  R.builder.hidden = !parts.length;
   R.builder.replaceChildren(...parts);
   fillSort();
 }
 
-// the Sort bar below the filters, aligned right: the options offered, «Best match» first while searching
+// the Sort & Tags bar below the filters, aligned right: Tags toggle switch + Sort options («Best match» first while searching)
 let sortSel = null;
+const canShowTags = () => Boolean(s.collection && !isTable(s.collection)
+  && (tagTree.length > 0 || tagCounts.size > 0 || s.tags.length > 0 || s.tagPath.length > 0));
+const samePath = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+const startsWithPath = (full, prefix) => prefix.length < full.length && prefix.every((v, i) => v === full[i]);
+const isPrefixOrSame = (full, prefix) => prefix.length <= full.length && prefix.every((v, i) => v === full[i]);
+const isBranchOpen = (pathArr) => Boolean(openTagPath.length && (isPrefixOrSame(openTagPath, pathArr)
+  || (openExtra > 0 && pathArr.length <= openTagPath.length + openExtra && isPrefixOrSame(pathArr, openTagPath))));
+
 function fillSort() {
   if (!sortSel || !R?.sortBar) return;
-  const opts = orderScope();
-  R.sortBar.hidden = !s.collection || !opts.length;
-  if (R.sortBar.hidden) return;
+  const opts = orderScope(), hasTags = canShowTags();
+  const activeTags = s.tags.length + (s.tagPath.length ? 1 : 0);
+  R.tagSwitch.hidden = !hasTags;
+  R.tagChk.checked = tagsOpen;
+  R.tagBadge.hidden = !activeTags;
+  if (activeTags) R.tagBadge.textContent = String(activeTags);
+  R.sortGroup.hidden = !opts.length;
+  R.sortBar.hidden = !s.collection || (!opts.length && !hasTags && !R.chips.childElementCount);
+  if (!opts.length) return;
   sortSel.replaceChildren(...(s.query ? [h("option", { value: "score" }, "Best match")] : []), ...opts.map((o) => h("option", { value: o.name }, o.name)));
   sortSel.value = orderNow();
   sortSel.classList.toggle("on", !!s.order && s.order !== "score");
+}
+
+function pickTagBranch(pathArr, hasKids) {
+  const parent = pathArr.slice(0, -1);
+  if ((hasKids && isPrefixOrSame(openTagPath, pathArr)) || (!hasKids && samePath(s.tagPath, pathArr))) {
+    openTagPath = parent;
+    openExtra = 0;
+    if (s.tagPath.length && isPrefixOrSame(s.tagPath, pathArr)) changed({ tagPath: parent }, true);
+    else drawTagTree();
+    return;
+  }
+  openTagPath = pathArr;
+  openExtra = 1;
+  changed({ tagPath: pathArr }, true);
+}
+
+function drawTagPane() {
+  if (!R?.tagPane) return;
+  fillSort();
+  const show = tagsOpen && canShowTags();
+  R.tagPane.hidden = !show;
+  R.contentBox.classList.toggle("split", show);
+  if (show) drawTagTree();
+}
+
+function filterTreeNodes(nodes, q) {
+  const out = [];
+  for (const n of nodes || []) {
+    const kids = n.children?.length ? filterTreeNodes(n.children, q) : [];
+    if (!q || fold(n.tag).includes(q) || kids.length) {
+      out.push({ tag: n.tag, count: n.count, children: kids });
+    }
+  }
+  return out;
+}
+
+function drawTagTree() {
+  if (!R?.tagTreeBox || R.tagPane.hidden) return;
+  const rawTree = live?.tags ? live.tags : tagTree.length ? tagTree : [...tagCounts.entries()].map(([tag, count]) => ({ tag, count, children: [] }));
+  const q = fold(tagFilter.trim());
+  const roots = q ? filterTreeNodes(rawTree, q) : rawTree;
+  R.tagClear.hidden = !(s.tags.length || s.tagPath.length);
+  const sub = R.tagPaneHead.querySelector(".nw-tsub");
+  if (sub) sub.textContent = roots.length ? `(${countOf(roots.length)})` : "";
+
+  if (!roots.length) {
+    R.tagTreeBox.replaceChildren(h("p", { class: "nw-none" }, q ? "No matching tags" : "No tags in this view"));
+    return;
+  }
+
+  const renderNode = (node, pathArr, depth) => {
+    const kids = node.children || [];
+    const hasKids = kids.length > 0;
+    const isExpanded = hasKids && (Boolean(q) || isBranchOpen(pathArr));
+    const isOn = samePath(s.tagPath, pathArr) || (!s.tagPath.length && s.tags.includes(node.tag));
+    const inPath = !isOn && startsWithPath(s.tagPath, pathArr);
+    const canCollapseRow = hasKids && isPrefixOrSame(openTagPath, pathArr);
+    const caret = hasKids
+      ? h("button", {
+          type: "button",
+          class: "nw-tcaret",
+          title: isExpanded ? "Collapse branch" : "Expand branch",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            if (isExpanded) {
+              const parent = pathArr.slice(0, -1);
+              openTagPath = parent;
+              openExtra = 0;
+              if (s.tagPath.length && isPrefixOrSame(s.tagPath, pathArr)) changed({ tagPath: parent }, true);
+              else drawTagTree();
+            } else {
+              openTagPath = pathArr;
+              openExtra = 1;
+              drawTagTree();
+            }
+          },
+        }, isExpanded ? "▾" : "▸")
+      : h("span", { class: "nw-tpad" });
+
+    const row = h(
+      "div",
+      {
+        class: `nw-trow${isOn ? " on" : inPath ? " in-path" : ""}`,
+        style: { paddingLeft: `${6 + depth * 14}px` },
+        onclick: () => pickTagBranch(pathArr, hasKids),
+        title: canCollapseRow ? "Click to collapse branch" : isOn ? "Click to unselect tag" : `Filter by ${pathArr.join(" › ")}`,
+      },
+      caret,
+      h("span", { class: "nw-tname" }, node.tag),
+      node.count != null ? h("span", { class: "nw-n" }, countOf(node.count)) : null
+    );
+
+    if (!hasKids || !isExpanded) return row;
+    return h("div", { class: "nw-tbranch" }, row, ...kids.map((c) => renderNode(c, [...pathArr, c.tag], depth + 1)));
+  };
+
+  R.tagTreeBox.replaceChildren(...roots.map((r) => renderNode(r, [r.tag], 0)));
 }
 
 // one filter field: yes / no a list of three, a number or a date two boxes (from, to), a list of values a button that
@@ -613,19 +850,19 @@ const domainText = (d) => {
 };
 function domainControl(d) {
   const on = domainOn(d);
-  const sel = h("select", { title: domainText(d) }, h("option", { value: "on" }, domainText(d)), h("option", { value: "off" }, "All"));
-  sel.value = on ? "on" : "off";
-  sel.classList.toggle("on", on);
-  sel.addEventListener("change", async () => {
+  const tip = `${domainText(d)}${d.always ? " · Applied by default (click to toggle off)" : ""}`;
+  const btn = h("button", { type: "button", class: `nw-dpill${on ? " on" : ""}`, "aria-pressed": String(on), title: tip }, d.name);
+  btn.addEventListener("click", async () => {
+    const want = on ? "off" : "on";
     const next = { ...s.domains };
-    if (sel.value === (d.always ? "on" : "off")) delete next[d.name];
-    else next[d.name] = sel.value;
+    if (want === (d.always ? "on" : "off")) delete next[d.name];
+    else next[d.name] = want;
     s.domains = next;
     s.order = null;   // the domain's own sort options, its default
     changed({});
     await loadStoreFilters(s.collection);   // the counts within the domains in force
   });
-  return q(d.name, sel);
+  return btn;
 }
 
 function fieldControl(fd) {
@@ -660,7 +897,9 @@ function fieldControl(fd) {
       });
       return inp;
     };
-    return qRange(fd.label, day("from"), h("span", { class: "nw-ql" }, "–"), day("to"));
+    const cell = qRange(fd.label, day("from"), h("span", { class: "nw-ql" }, "–"), day("to"));
+    cell.classList.add("date");
+    return cell;
   }
   if (fd.type === "number") {
     // the smallest and largest number of the store's records as the hint of each box
@@ -677,8 +916,10 @@ function fieldControl(fd) {
       inp.addEventListener("keydown", (ev) => { if (ev.key === "Enter") inp.blur(); });
       return inp;
     };
-    return qRange(fd.label, box("from", fd.min != null ? `from ${num(fd.min)}` : "from"), h("span", { class: "nw-ql" }, "–"),
+    const cell = qRange(fd.label, box("from", fd.min != null ? `from ${num(fd.min)}` : "from"), h("span", { class: "nw-ql" }, "–"),
       box("to", fd.max != null ? `to ${num(fd.max)}` : "to"));
+    cell.classList.add("num");
+    return cell;
   }
   const btn = h("button", { type: "button", class: "nw-pick" });
   const relabel = () => {
@@ -807,12 +1048,18 @@ function tagChips(it, pick = true) {
   return h("div", { class: "nw-tagrow" }, (it.tags || []).map((g) => {
     const hit = (it.tag_matches || []).includes(g);
     const typed = hit ? it.fuzzy?.[fold(g)] || g.split(/\s+/).map((w) => it.fuzzy?.[fold(w)]).find(Boolean) : null;
-    const on = s.tags.includes(g), n = tagCounts.get(g);
+    const inSingle = s.tags.includes(g), inBranch = s.tagPath.includes(g), on = inSingle || inBranch;
+    const n = tagCounts.get(g);
     const tip = !pick ? null : on ? "Click to stop filtering by this tag"
       : `${n != null ? `${plural(n, "record has", "records have")} this tag · ` : ""}click to filter`;
     const chip = h("span", { class: `nw-tag${hit ? " hit" : ""}${typed ? " fz" : ""}${pick ? " pick" : ""}${on ? " on" : ""}`,
-      title: [typed ? `≈ ${typed}` : null, tip].filter(Boolean).join(" · ") || null }, g);
-    if (pick) chip.addEventListener("click", (ev) => { ev.stopPropagation(); changed({ tags: on ? s.tags.filter((x) => x !== g) : [...s.tags, g] }); });
+      title: [typed ? `≈ ${typed}` : null, tip].filter(Boolean).join(" · ") || null }, ico("tag"), g);
+    if (pick) chip.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (inSingle) changed({ tags: s.tags.filter((x) => x !== g) }, true);
+      else if (inBranch) { openTagPath = []; openExtra = 0; changed({ tagPath: [] }, true); }
+      else changed({ tags: [...s.tags, g] }, true);
+    });
     return chip;
   }));
 }
@@ -1157,66 +1404,225 @@ async function afterWrite(name) {
 // -- Import Excel / CSV: the file into a new data store (named after it), or a table updated with it -------------------
 const NAME_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
 const slug = (name) => fold(name.replace(/\.[^.]+$/, "")).replace(/[^a-z0-9_.-]+/g, "-").replace(/^[^a-z]+/, "").replace(/[-.]+$/, "").slice(0, 64);
+// -- Excel / CSV into a table, as the console's: the file; «Import into» a new data store or one to update; the file read first
+// (/import/preview) -- its sheet, the column
+// each row's id comes from, its columns (searched or not, a filter or not, a type), and what an update does to the table --
+// then the import; the filter fields picked saved with it (admin keys)
+const MAX_IMPORT_MB = 10;
 function importDialog() {
   const file = h("input", { type: "file", accept: ".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
   const tableNames = stores.filter((c) => isTable(c.name)).map((c) => c.name);
-  const asNew = h("input", { type: "radio", name: "nw-into", value: "new", checked: true });
-  const asUpd = h("input", { type: "radio", name: "nw-into", value: "update", disabled: !tableNames.length });
-  const name = h("input", { type: "text", maxLength: 64, autocomplete: "off", placeholder: "store name, e.g. customers" });
+  const radio = (value, label, off) => {
+    const r = h("input", { type: "radio", name: "nw-into", value, disabled: off });
+    return [r, h("label", { class: `nw-radio${off ? " off" : ""}` }, r, label)];
+  };
+  const [asNew, newLabel] = radio("new", "New data store", false);
+  const [asUpd, updLabel] = radio("update", "Update a data store", !tableNames.length);
+  asNew.checked = true;
+  const name = h("input", { type: "text", autocomplete: "off", maxLength: 64, placeholder: "store name, e.g. customers" });
   const target = h("select", {}, tableNames.map((n) => h("option", { value: n }, n)));
   if (isTable(s.collection)) target.value = s.collection;
-  const sheetName = h("input", { type: "text", autocomplete: "off", placeholder: "the first sheet" });
-  const idCol = h("input", { type: "text", autocomplete: "off", placeholder: "none: rows are numbered" });
+  const sheetSel = h("select", {});
+  const sheetField = field("Sheet", sheetSel);
+  // the column each row's id comes from -- one whose values are all there and all different; idPicked: what was picked here
+  const idSel = h("select", { title: "Each row's id: what ties it to your own database" });
+  const idField = field("Id column", idSel);
+  let idPicked = null;
+  idSel.addEventListener("change", () => { idPicked = idSel.value; if (updating()) preview(); });
+  const colsBox = h("div", { class: "nw-fields" });
+  const colsField = field("Columns", colsBox);
+  const diffLine = h("div", { class: "nw-diff" });
   const err = h("div", { class: "nw-err" });
-  const nameField = field("New data store", name), targetField = field("Table to update", target);
-  const show = () => { nameField.hidden = asUpd.checked; targetField.hidden = !asUpd.checked; };
-  for (const r of [asNew, asUpd]) r.addEventListener("change", show);
+  const show = (node, on) => { node.style.display = on ? "" : "none"; };
+  const updating = () => asUpd.checked;
+  const storeName = () => (updating() ? target.value : name.value.trim());
+  const freeName = (base) => {
+    const taken = new Set(stores.map((c) => c.name));
+    let n = base, i = 2;
+    while (taken.has(n)) n = `${base.slice(0, 60)}-${i++}`;
+    return n;
+  };
+  let cols = [], dropped = [], diff = null, asked = 0;
+  const warnOf = (nm) => (!diff ? "" : diff.warning === "columns"
+    ? `This file is unlike «${nm}» (few columns in common). Do you want to go ahead?`
+    : diff.warning === "rows" ? `This deletes ${num(diff.deleted)} of the ${num(diff.rows_now)} rows of «${nm}». Do you want to go ahead?` : "");
+  const drawDiff = () => {
+    const on = updating() && !!diff;
+    show(diffLine, on);
+    if (!on) return;
+    const nm = target.value, cut = (xs) => xs.slice(0, 4).join(", ") + (xs.length > 4 ? "…" : "");
+    const parts = [`«${nm}»: ${num(diff.kept)} rows kept · ${num(diff.changed)} changed · ${num(diff.added)} added · ${num(diff.deleted)} deleted`];
+    if (diff.columns_added?.length) parts.push(`new columns: ${cut(diff.columns_added)}`);
+    if (diff.columns_dropped?.length) parts.push(`columns dropped: ${cut(diff.columns_dropped)}`);
+    const warn = warnOf(nm);
+    diffLine.replaceChildren(h("span", {}, parts.join(" · ")), ...(warn ? [h("span", { class: "warn" }, warn)] : []));
+  };
+  const drawCols = () => {
+    show(colsField, cols.length + dropped.length > 0);
+    // a field of the table whose column the file no longer has: greyed, it goes with the update
+    const gone = dropped.map((x) => h("div", { class: "nw-frow imp off gone" }, h("span"), h("input", { type: "checkbox", disabled: true }),
+      h("span", { class: "nw-fcol" }, x.label), h("span", {}, ""), h("span", { class: "nw-fsrc" }, "No longer in the file: no longer a filter")));
+    const head = h("div", { class: "nw-fhead imp" }, h("span", { title: "The search looks in this column" }, "Search"),
+      h("span", { title: "Filter by this field" }, "Filter"), h("span", {}, "Columns"), h("span", {}, "Type"), h("span"));
+    colsBox.replaceChildren(head, ...gone, ...cols.map((r) => {
+      const find = h("input", { type: "checkbox", title: "The search looks in this column", checked: r.find });
+      find.addEventListener("change", () => { r.find = find.checked; });
+      const on = h("input", { type: "checkbox", title: "Filter by this field", checked: r.on, disabled: !cfg.admin });
+      on.addEventListener("change", () => { r.on = on.checked; });
+      const type = h("select", { disabled: !cfg.admin }, FIELD_TYPES.map(([v, l]) => h("option", { value: v }, l)));
+      type.value = r.type;
+      type.addEventListener("change", () => { r.type = type.value; });
+      return h("div", { class: "nw-frow imp" }, find, on, h("span", { class: "nw-fcol" }, r.label), type,
+        h("span", { class: "nw-fsrc", title: (r.values || []).join(", ") }, r.values?.length ? `e.g. ${r.values.slice(0, 3).join(", ")}` : ""));
+    }));
+  };
+  // the file read (its sheets, columns, a type each): again for another sheet, or the other store (what it filters by, what the
+  // update does). match: a file just picked -- the server picks the table its columns match, if one does
+  async function preview(match = false) {
+    const f = file.files[0];
+    err.textContent = "";
+    cols = [];
+    dropped = [];
+    diff = null;
+    drawCols();
+    drawDiff();
+    if (!f) return;
+    if (f.size > MAX_IMPORT_MB * 1024 * 1024) { err.textContent = `The file is larger than ${MAX_IMPORT_MB} MB.`; return; }
+    const my = ++asked;
+    const fd = new FormData();
+    fd.append("file", f, f.name);
+    if (match) fd.append("match", "1");
+    else if (updating() && target.value) fd.append("collection", target.value);
+    if (sheetSel.value) fd.append("sheet", sheetSel.value);
+    if (idPicked !== null && !match) fd.append("id_column", idPicked);
+    try {
+      const d = await api("POST", "/v1/neperi/import/preview", fd);
+      if (my !== asked) return;
+      if (match) {
+        const hit = d.matched && tableNames.includes(d.collection);
+        (hit ? asUpd : asNew).checked = true;
+        if (hit) target.value = d.collection;
+        sync();
+      }
+      dropped = d.fields_dropped || [];
+      diff = d.diff || null;
+      drawDiff();
+      const sheets = d.sheets || [];
+      sheetSel.replaceChildren(...sheets.map((n) => h("option", { value: n }, n)));
+      sheetSel.value = d.sheet || "";
+      show(sheetField, sheets.length > 1);
+      const own = updating() ? d.table_id_column || "" : null;
+      const ids = [...(d.id_columns || [])];
+      if (own && !ids.includes(own)) ids.push(own);
+      idSel.replaceChildren(h("option", { value: "" }, "Row number in the file"), ...ids.map((c) => h("option", { value: c }, c)));
+      const want = idPicked ?? (own ?? d.id_suggest ?? "");
+      idSel.value = ids.includes(want) ? want : "";
+      show(idField, true);
+      // ticked: a column the store filters by already, and a new one whose values suggest a filter; searched: every column of
+      // a new table, an update -- the ones the table searches
+      const sc = d.table && Array.isArray(d.search_columns) ? new Set(d.search_columns) : null;
+      cols = (d.suggestions || []).map((x) => ({ ...x, on: x.field || (x.type !== "text" && x.column !== idSel.value), was: x.field,
+        type: x.type === "text" ? "list" : x.type, find: !sc || sc.has(x.column) }));
+      drawCols();
+    } catch (e) {
+      if (my === asked) err.textContent = errText(e);
+    }
+  }
+  const sync = () => { show(name, !updating()); show(target, updating()); };
   file.addEventListener("change", () => {
     const f = file.files[0];
-    if (!f) return;
-    // a file named as a table it updates: that table, else a new store named after the file (a free name)
-    const base = slug(f.name) || "table", taken = new Set(stores.map((c) => c.name));
-    if (tableNames.includes(base)) { asUpd.checked = true; target.value = base; } else {
-      let n = base, i = 2;
-      while (taken.has(n)) n = `${base.slice(0, 60)}-${i++}`;
-      if (!name.value.trim() || name.dataset.auto) { name.value = n; name.dataset.auto = "1"; }
-    }
-    show();
+    if (f && !name.value.trim()) name.value = freeName(slug(f.name) || "table");
+    sheetSel.replaceChildren();          // another file: its first sheet
+    idPicked = null;                     // and its own id column
+    preview(true);
   });
-  name.addEventListener("input", () => { delete name.dataset.auto; });
-  const run = async (btn) => {
-    const f = file.files[0], into = asUpd.checked ? target.value : name.value.trim();
-    if (!f) { err.textContent = "Pick an .xlsx or .csv file."; return; }
-    if (!NAME_RE.test(into)) { err.textContent = "A store's name: lowercase letters, digits, _ . -, starting with a letter."; return; }
+  for (const r of [asNew, asUpd]) r.addEventListener("change", () => { sync(); preview(); });
+  target.addEventListener("change", () => preview());
+  sheetSel.addEventListener("change", () => preview());
+  let ui = null;
+  const send = async (btn) => {
+    const f = file.files[0], nm = storeName(), upd = updating();
+    if (!f) { err.textContent = "Choose an .xlsx or .csv file."; return; }
+    if (!nm) { err.textContent = "Name the data store."; return; }
+    if (!NAME_RE.test(nm)) { err.textContent = "A store's name: lowercase letters, digits, _ . -, starting with a letter."; return; }
+    if (cols.length && !cols.some((r) => r.find)) { err.textContent = "Pick one column at least to search in."; return; }
+    if (!upd && stores.some((c) => c.name === nm)) {
+      err.textContent = `There is already a data store «${nm}»: give another name, or choose Update a data store.`;
+      return;
+    }
+    if (f.size > MAX_IMPORT_MB * 1024 * 1024) { err.textContent = `The file is larger than ${MAX_IMPORT_MB} MB.`; return; }
+    // an update says what it does, the numbers first (and the warning again): a table picked by mistake shows here
+    const question = !diff
+      ? `Replace the data of «${nm}» with this file? Rows no longer in the file are deleted; the other rows keep their category and metadata.`
+      : `Update «${nm}» with this file: ${num(diff.kept)} rows kept, ${num(diff.changed)} changed, ${num(diff.added)} added, ${num(diff.deleted)} deleted. The rows kept keep their metadata.${warnOf(nm) ? ` ${warnOf(nm)}` : ""}`;
+    if (upd && !(await confirmDialog(question, { danger: true, ok: "Update" }))) return;
     const fd = new FormData();
-    fd.append("file", f);
-    if (asUpd.checked) fd.append("override", "yes");
-    if (sheetName.value.trim()) fd.append("sheet", sheetName.value.trim());
-    if (idCol.value.trim()) fd.append("id_column", idCol.value.trim());
+    fd.append("file", f, f.name);
+    if (upd) fd.append("override", "yes");
+    if (sheetSel.value) fd.append("sheet", sheetSel.value);
+    fd.append("id_column", idSel.value);         // said always -- empty: the row numbers
+    if (cols.some((r) => !r.find)) for (const r of cols.filter((x) => x.find)) fd.append("search_columns", r.column);
+    else if (upd) for (const r of cols) fd.append("search_columns", r.column);
+    const label = btn.textContent;
     btn.disabled = true;
-    err.textContent = "Importing…";
+    btn.textContent = "Importing…";
+    err.textContent = "";
+    let d;
     try {
-      const r = await api("POST", `/v1/neperi/collections/${enc(into)}/import`, fd);
-      ui.close();
-      toast(`${into}: ${plural(r.upserted, "row", "rows")} written${r.deleted ? `, ${num(r.deleted)} deleted` : ""}${r.skipped ? `, ${num(r.skipped)} skipped` : ""}`, "ok");
-      await loadStores();
-      await pickStore(into);
-      go2records();
-      // a new table: what it is filtered by is picked next, from its columns (admin keys)
-      if (!asUpd.checked && cfg.admin) setupDialog(into, "fields");
+      d = await api("POST", `/v1/neperi/collections/${enc(nm)}/import`, fd);
     } catch (e) {
       btn.disabled = false;
+      btn.textContent = label;
       err.textContent = errText(e);
+      return;
     }
+    ui.close();
+    toast(`Imported ${plural(d.upserted, "row", "rows")} into ${nm}${d.skipped ? ` · ${plural(d.skipped, "row", "rows")} skipped` : ""}`, "ok");
+    if (cfg.admin && cols.length + (upd ? dropped.length : 0)) {   // the filter fields (admin keys)
+      try {
+        await saveImportFields(nm, [...cols, ...(upd ? dropped.map((x) => ({ ...x, was: true, on: false })) : [])]);
+      } catch (e) {
+        toast(errText(e), "err");
+      }
+    }
+    await loadStores();
+    await pickStore(nm);
+    go2records();
   };
-  const ok = h("button", { class: "primary", onclick: () => run(ok) }, "Import");
-  const ui = sheet("Import Excel / CSV", h("div", { class: "nw-form" },
-    field("File (.xlsx, .csv)", file),
-    h("div", { class: "nw-into" }, h("label", { class: "nw-radio" }, asNew, "A new data store"),
-      h("label", { class: `nw-radio${tableNames.length ? "" : " off"}` }, asUpd, "Update a table")),
-    nameField, targetField, h("div", { class: "nw-row2" }, field("Sheet", sheetName), field("ID column", idCol)), err),
-  (leave) => [h("span", { class: "spacer" }), h("button", { onclick: leave }, "Cancel"), ok]);
-  show();
+  const ok = h("button", { class: "primary", onclick: () => send(ok) }, "Import");
+  sync();
+  show(sheetField, false);
+  show(idField, false);
+  drawCols();
+  drawDiff();
+  ui = sheet("Import Excel / CSV", h("div", { class: "nw-form" },
+    field("File", file),
+    field("Import into", h("div", { class: "nw-into" }, newLabel, updLabel), name, target, diffLine),
+    sheetField,
+    idField,
+    colsField,
+    h("p", { class: "nw-limits" }, `Up to ${MAX_IMPORT_MB} MB · 50 columns; the first row names the columns`),
+    err),
+  (leave) => [h("span", { class: "spacer" }), h("button", { onclick: leave }, "Cancel"), ok], { wide: true });
+}
+// the filter fields an import picked (admin keys; they are the account's): one no longer ticked leaves this store (deleted when
+// it filtered no other), one ticked takes this store in -- its label, type, the table's column it reads
+async function saveImportFields(name, rows) {
+  const all = new Map(((await api("GET", "/v1/neperi/fields")).fields || []).map((d) => [d.key, d]));
+  for (const r of rows.filter((x) => x.was && !x.on)) {
+    const d = all.get(r.key);
+    const others = (d?.collections?.length ? d.collections : stores.map((c) => c.name)).filter((n) => n !== name);
+    if (!d || !others.length) await api("DELETE", `/v1/neperi/fields/${enc(r.key)}`);
+    else await api("PUT", `/v1/neperi/fields/${enc(r.key)}`, { collections: others });
+  }
+  let pos = 0;
+  for (const r of rows.filter((x) => x.on)) {
+    const d = all.get(r.key);
+    const collections = d ? (d.collections?.length ? [...new Set([...d.collections, name])] : []) : [name];
+    await api("PUT", `/v1/neperi/fields/${enc(r.key)}`, { label: String(r.label || r.key).trim(), type: r.type, collections, position: pos++,
+      ...(r.column && !BUILTIN_KEYS.has(r.key) ? { column: r.column } : {}),
+      ...(r.type === "status" ? { choices: r.options || r.values || [] } : {}) });
+  }
 }
 const go2records = () => { if (location.hash !== "#/records") location.hash = "#/records"; else if (R) changed({}); };
 
@@ -1273,26 +1679,28 @@ async function setupDialog(name, tab = null) {
     h("div", {}, h("button", { type: "button", class: "small", onclick: () => { crows.push({ from: null, name: "", count: 0, gone: false }); drawCats(); catList.querySelector(".nw-crow:last-child input")?.focus(); } }, "+ Add a category"))) : null;
   // filter fields: a row each -- on, its label, its type, where its values come from (and a few of them)
   const fieldPane = withFields ? h("div", { class: "nw-pane" },
-    frows.length ? h("div", { class: "nw-fhead" }, h("span", {}), h("span", {}, "Label"), h("span", {}, "Type"), h("span", {}, table ? "Column" : "Metadata key")) : null,
+    frows.length ? h("div", { class: "nw-fhead" }, h("span", {}), h("span", {}), h("span", {}, "Label"), h("span", {}, "Type"), h("span", {}, table ? "Column" : "Metadata key")) : null,
     h("div", { class: "nw-fields" }, frows.length ? frows.map((r) => {
       const on = h("input", { type: "checkbox", checked: r.on, title: "Filter by it" });
       const label = h("input", { type: "text", value: r.label, maxLength: 60 });
       const type = h("select", { disabled: BUILTIN_KEYS.has(r.key) }, FIELD_TYPES.map(([v, l]) => h("option", { value: v }, l)));
       type.value = r.type;
-      // a status: its options on a line under the row, «;» between them (filled from the values its records carry)
-      const opts = h("input", { type: "text", value: (r.options || []).join("; "), maxLength: 3000,
-        placeholder: "Options, «;» between them — e.g. Draft; Published; Archived" });
-      opts.addEventListener("input", () => { r.options = opts.value.split(";").map((x) => x.trim().replace(/\s+/g, " ")).filter(Boolean); });
-      const optRow = h("div", { class: "nw-fopts" }, h("span", { class: "nw-fsrc" }, "Options"), opts);
-      const showOpts = () => { optRow.hidden = r.type !== "status"; };
-      const row = h("div", { class: `nw-frow${r.on ? "" : " off"}` }, on, label, type,
+      // a status: its options behind a ☰ (as the console's) -- a popup, one a line, in order (filled from the values its records
+      // carry when the type turns to Status); the ☰ keeps its place, hidden, for the other types so nothing moves
+      const vals = h("button", { type: "button", class: "small nw-vals", onclick: () => optionsPopup(r, showOpts) }, "☰");
+      const showOpts = () => {
+        vals.style.visibility = r.type === "status" ? "" : "hidden";
+        vals.classList.toggle("has", (r.options || []).length > 0);
+        vals.title = `Options (${(r.options || []).length})`;
+      };
+      const row = h("div", { class: `nw-frow${r.on ? "" : " off"}` }, on, vals, label, type,
         h("span", { class: "nw-fsrc", title: (r.values || []).join(" · ") }, BUILTIN_KEYS.has(r.key) ? `${r.key} — the record's own day` : table ? r.column : r.key,
-          r.values?.length ? h("span", { class: "muted" }, ` — ${r.values.slice(0, 3).join(" · ")}`) : null), optRow);
+          r.values?.length ? h("span", { class: "muted" }, ` — ${r.values.slice(0, 3).join(" · ")}`) : null));
       on.addEventListener("change", () => { r.on = on.checked; row.classList.toggle("off", !r.on); });
       label.addEventListener("input", () => { r.label = label.value; });
       type.addEventListener("change", () => {
         r.type = type.value;
-        if (r.type === "status" && !(r.options || []).length) { r.options = [...(r.values || [])]; opts.value = r.options.join("; "); }
+        if (r.type === "status" && !(r.options || []).length) r.options = [...(r.values || [])];   // filled from the records
         showOpts();
       });
       showOpts();
@@ -1747,6 +2155,8 @@ async function start() {
     remember(STORE_KEY, s.collection);
     if (!isTable(s.collection)) s.category = p.get("category") || null;
     s.tags = p.getAll("tag");
+    s.tagPath = p.getAll("tp");
+    if (s.tagPath.length) { tagsOpen = true; openTagPath = [...s.tagPath]; openExtra = 1; }
     loadStoreFilters(s.collection);
   }
   if (!location.hash) history.replaceState(null, "", `${location.pathname}${location.search}#/records`);
