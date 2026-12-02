@@ -12,11 +12,6 @@ A zero-dependency web search UI and lightweight data manager for **[Neperi Searc
 
 Explore ready-to-run templates built on the public **Neperi Search REST API** to see how instant typo-tolerant & faceted search fits different products:
 
-| Console & Catalog Table (`neperi-search-client`) | Tech Startup Job Board (`neperi-job-board`) |
-|---|---|
-| <a href="https://github.com/neperisearch/neperi-search-client"><img src="docs/demo.gif" alt="Neperi Search Console & Table UI" width="420"></a> | <a href="https://github.com/neperisearch/neperi-job-board"><img src="docs/templates/job-board.png" alt="Neperi Tech Startup Job Board Template" width="420"></a> |
-| **This repository** — Multi-store search UI, Excel/CSV data grids, 3-color match highlights, and optional local data manager (`NEPERI_WRITE=1`). | **[neperi-job-board →](https://github.com/neperisearch/neperi-job-board)** — Job board landing page with typo-tolerant role/skill search, featured listings, and faceted filters (*Job Type, Role, Remote, Salary, Location*). |
-
 ---
 
 ## Quick Start
@@ -87,29 +82,6 @@ Browser (public/)  ── /api/v1/... ──►  server.mjs  ── Bearer Key �
 - **Recommended production settings:** Use a **read-only** API key, leave `NEPERI_WRITE` unset, and explicitly list your public stores in `NEPERI_COLLECTIONS` (for example, `NEPERI_COLLECTIONS=products,help_center`).
 
 ---
-
-## Changes Made in Neperi (Webhooks)
-
-Your database stays the source: each record's key is the item's `id`, and your backend writes to Neperi when a record
-changes. What changes in Neperi itself -- an edit in the console, an AI agent's write over MCP, an Excel import, a bulk
-action -- comes back to your server as webhooks:
-
-1. Make this server reachable over https -- while you try it, a tunnel such as `cloudflared tunnel --url http://localhost:8080`.
-2. Create a webhook with an admin key, in the console (**Webhooks**) or by API:
-
-   ```bash
-   curl -X POST https://app.neperi.com/v1/webhooks \
-     -H "Authorization: Bearer $NEPERI_ADMIN_KEY" -H "Content-Type: application/json" \
-     -d '{"url": "https://<your tunnel>/hooks/neperi", "events": ["neperi.item.*"]}'
-   ```
-
-   In your own app, add `"skip_keys": ["<the key your backend writes with>"]` so its own writes do not come back to it.
-3. Start the server with the `secret` of the answer: `NEPERI_WEBHOOK_SECRET=whsec_... NEPERI_API_KEY=... node server.mjs`.
-
-Each change is then checked (its signature), passed over when it came already, and logged; `hook()` in `server.mjs` is
-where your backend writes it into its database -- by id, when its `rev` is newer. What it missed while it was down:
-`GET /v1/neperi/collections/{name}/changes?after=<cursor>`. The events, retries and signature: «Webhooks and changes» in
-https://app.neperi.com/llms-full.txt.
 
 ---
 
